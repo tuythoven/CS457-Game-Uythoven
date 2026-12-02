@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sprint 3 TCP Trivia Game Client."""
+"""Sprint 5 TCP Trivia Game Client with Stateful Reconnection Support."""
 
 import argparse
 import json
@@ -26,7 +26,7 @@ def parse_arguments():
         "-p", "--port", required=True, type=int, help="Server port (1024-65535)"
     )
     parser.add_argument(
-        "-n", "--name", default="Player 1", help="Player alias for CONNECT message"
+        "-n", "--name", default="Player1", help="Player alias for CONNECT message"
     )
     args = parser.parse_args()
     if not (1024 <= args.port <= 65535):
@@ -35,10 +35,50 @@ def parse_arguments():
     return args
 
 
+def render_turn_prompt(sock, player_name, msg, resumed=False):
+    header = (
+        f"=== STATE RESUMED (Turn {msg.get('round')}) ==="
+        if resumed
+        else f"--- Turn {msg.get('round')} ---"
+    )
+    print(f"\n{header}")
+    print(f"Scores: {msg.get('scores')}")
+    if "active_player" in msg:
+        print(f"Active Player: {msg.get('active_player')}")
+
+    q_data = msg.get("next_question", {})
+    print(f"{q_data.get('prompt')}")
+
+    is_my_turn = msg.get("is_my_turn", False)
+    options = q_data.get("options", [])
+
+    if is_my_turn:
+        for idx, option in enumerate(options):
+            print(f"  [{idx}] {option}")
+
+        try:
+            choice_str = input("Select option index (0-3): ").strip()
+            choice_val = int(choice_str) if choice_str else 0
+        except ValueError:
+            choice_val = 0
+
+        move_msg = {
+            "msg_type": "MOVE",
+            "player_id": player_name,
+            "payload": {
+                "question_id": q_data.get("question_id"),
+                "choice": choice_val,
+            },
+            "timestamp": int(time.time()),
+        }
+        send_message(sock, move_msg)
+    else:
+        print("[~] Waiting for opponent to take their turn...")
+
+
 def main():
     args = parse_arguments()
 
-    # DNS Resolution Exception Handling (Mandatory Requirement)
     try:
         server_ip = socket.gethostbyname(args.hostname)
     except socket.gaierror:
@@ -72,11 +112,9 @@ def main():
         send_message(client_sock, connect_msg)
 
         while True:
-            # Accumulate incoming stream until newline delimiter is reached
             while "\n" not in receive_buffer:
                 data = client_sock.recv(4096)
                 if not data:
-                    # TCP EOF Check: Prevents 100% CPU infinite loop
                     print("\n[!] Connection closed by remote host (TCP EOF).")
                     return
                 receive_buffer += data.decode("utf-8")
@@ -104,37 +142,16 @@ def main():
                 print("=" * 50)
 
             elif msg_type == "STATE_UPDATE":
-                print(f"\n--- Turn {msg.get('round')} ---")
-                print(f"Scores: {msg.get('scores')}")
-                q_data = msg.get("next_question", {})
-                print(f"{q_data.get('prompt')}")
+                render_turn_prompt(client_sock, args.name, msg, resumed=False)
 
-                is_my_turn = msg.get("is_my_turn", False)
-                options = q_data.get("options", [])
+            elif msg_type == "STATE_RESUME":
+                render_turn_prompt(client_sock, args.name, msg, resumed=True)
 
-                if is_my_turn:
-                    for idx, option in enumerate(options):
-                        print(f"  [{idx}] {option}")
+            elif msg_type == "PLAYER_DISCONNECTED":
+                print(f"\n[!] {msg.get('message')}")
 
-                    try:
-                        choice_str = input("Select option index (0-3): ").strip()
-                        choice_val = int(choice_str) if choice_str else 0
-                    except ValueError:
-                        choice_val = 0
-
-                    move_msg = {
-                        "msg_type": "MOVE",
-                        "player_id": args.name,
-                        "payload": {
-                            "question_id": q_data.get("question_id"),
-                            "choice": choice_val,
-                        },
-                        "timestamp": int(time.time()),
-                    }
-                    send_message(client_sock, move_msg)
-                else:
-                    # Non-turn player: Display status and block on recv() for next update
-                    print("[~] Waiting for opponent to take their turn...")
+            elif msg_type == "PLAYER_RECONNECTED":
+                print(f"\n[+] Player {msg.get('player_id')} reconnected! Match active.")
 
             elif msg_type == "ERROR":
                 print(
@@ -149,13 +166,6 @@ def main():
                 print(f"Outcome: {msg.get('outcome')}")
                 print(f"Winner: {msg.get('winner')}")
                 print(f"Final Scores: {msg.get('final_scores')}")
-                break
-
-            elif msg_type == "DISCONNECT":
-                print(
-                    f"[!] Player {msg.get('player_id')} disconnected:"
-                    f" {msg.get('reason')}"
-                )
                 break
 
     except KeyboardInterrupt:
