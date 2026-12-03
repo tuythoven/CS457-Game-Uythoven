@@ -13,7 +13,8 @@ import time
 GRACE_PERIOD_SECONDS = 60
 sel = selectors.DefaultSelector()
 active_rooms = {}  # room_id -> GameRoom
-waiting_lobby = []  # list of (conn, player_id) tuples
+waiting_lobby = []  # list of (conn, player_id, buf_holder) tuples
+lobby_buffers = {}  # fileno -> buf_holder
 
 
 class GameRoom:
@@ -127,7 +128,7 @@ class GameRoom:
             self.prompt_active_player()
 
     def attach_reconnecting_player(self, slot, new_sock, player_id):
-        """Rebinds a reconnected socket to an existing slot and sends STATE_RESUME."""
+        """Rebinds a reconnected socket to an existing slot and sends STATE_RESUME to both players."""
         self.unregister_socket(slot)
         self.status[slot] = "CONNECTED"
         self.disconnected_at[slot] = None
@@ -135,52 +136,57 @@ class GameRoom:
 
         print(
             f"[+] Player '{player_id}' reconnected to {self.room_id} (slot {slot})."
-            " Sending STATE_RESUME."
+            " Sending STATE_RESUME to both players."
         )
 
         other_slot = 1 - slot
+        now_ts = int(time.time())
+        active_name = self.player_ids[self.active_idx]
+        q = self.current_questions.get(self.active_idx)
+
         self.send_to_slot(
             other_slot,
             {
                 "msg_type": "PLAYER_RECONNECTED",
                 "player_id": player_id,
                 "room_id": self.room_id,
-                "timestamp": int(time.time()),
+                "timestamp": now_ts,
             },
         )
 
-        is_my_turn = self.active_idx == slot
-        q = self.current_questions.get(self.active_idx)
-        active_name = self.player_ids[self.active_idx]
+        for target_slot in (slot, other_slot):
+            if self.status.get(target_slot) != "CONNECTED":
+                continue
 
-        if q:
-            q_payload = {
-                "question_id": q["question_id"],
-                "prompt": (
-                    q["prompt"]
-                    if is_my_turn
-                    else f"[Opponent's Turn] Waiting for {active_name} to answer..."
-                ),
-                "options": q["options"] if is_my_turn else [],
-            }
-        else:
-            q_payload = {
-                "question_id": 0,
-                "prompt": "Resuming match...",
-                "options": [],
-            }
+            is_my_turn = self.active_idx == target_slot
+            if q:
+                q_payload = {
+                    "question_id": q["question_id"],
+                    "prompt": (
+                        q["prompt"]
+                        if is_my_turn
+                        else f"[Opponent's Turn] Waiting for {active_name} to answer..."
+                    ),
+                    "options": q["options"] if is_my_turn else [],
+                }
+            else:
+                q_payload = {
+                    "question_id": 0,
+                    "prompt": "Resuming match...",
+                    "options": [],
+                }
 
-        resume_msg = {
-            "msg_type": "STATE_RESUME",
-            "room_id": self.room_id,
-            "round": self.turns_played + 1,
-            "scores": self.scores,
-            "active_player": active_name,
-            "is_my_turn": is_my_turn,
-            "next_question": q_payload,
-            "timestamp": int(time.time()),
-        }
-        self.send_to_slot(slot, resume_msg)
+            resume_msg = {
+                "msg_type": "STATE_RESUME",
+                "room_id": self.room_id,
+                "round": self.turns_played + 1,
+                "scores": self.scores,
+                "active_player": active_name,
+                "is_my_turn": is_my_turn,
+                "next_question": q_payload,
+                "timestamp": now_ts,
+            }
+            self.send_to_slot(target_slot, resume_msg)
 
     def process_message(self, slot, msg):
         if self.game_ended:
@@ -405,12 +411,16 @@ def find_disconnected_room_for_player(player_id):
 
 
 def remove_from_lobby(sock):
-    global waiting_lobby
+    global waiting_lobby, lobby_buffers
     try:
         sel.unregister(sock)
     except Exception:
         pass
-    waiting_lobby = [(s, buf) for (s, buf) in waiting_lobby if s is not sock]
+    try:
+        lobby_buffers.pop(sock.fileno(), None)
+    except Exception:
+        pass
+    waiting_lobby = [entry for entry in waiting_lobby if entry[0] is not sock]
 
 
 def handle_lobby_read(sock, buf_holder, questions, max_rounds, next_room_num):
@@ -454,6 +464,11 @@ def handle_lobby_read(sock, buf_holder, questions, max_rounds, next_room_num):
                         sel.unregister(s2)
                     except Exception:
                         pass
+                    for s_matched in (s1, s2):
+                        try:
+                            lobby_buffers.pop(s_matched.fileno(), None)
+                        except Exception:
+                            pass
 
                     room_id = f"room_{next_room_num:02d}"
                     next_room_num += 1
@@ -496,6 +511,7 @@ def load_questions_from_file(filepath="questions.json"):
 
 
 def main():
+    global lobby_buffers
     parser = argparse.ArgumentParser(description="TCP Trivia Server")
     parser.add_argument(
         "-p", "--port", default=8080, type=int, help="Listening port (1024-65535)"
